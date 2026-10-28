@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Easy Apply -> make it even easier
-// @version      0.2.0
+// @version      0.2.1
 // @description  Makes "Easy Apply" actually easy: 1) auto uncheck company to follow 2) closes pop after submit 3) auto click next on contact info 4) auto select SWE/SDET resume 5) logs empty fields on questions 6) auto submit 7) close post-apply popups 8) handle safety reminders 9) handle work auth and other steps
 // @author       kyxap | https://github.com/kyxap
 // @match        https://www.linkedin.com/*
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const followCompanySelector = 'input#follow-company-checkbox';
+    const followCompanySelector = 'input#follow-company-checkbox, input[id*="follow-company"]';
     const doneButtonOnPopUpSelector = 'div[data-test-modal][role="dialog"] > .artdeco-modal__actionbar .artdeco-button .artdeco-button__text'
     const xButtonOnPopUpSelector = 'button[data-test-modal-close-btn]';
     const nextButtonSelector = 'button[data-easy-apply-next-button]';
@@ -231,11 +231,14 @@
             if (submitButton) {
                 const followCompanyCheckbox = document.querySelector(followCompanySelector);
                 if (followCompanyCheckbox && followCompanyCheckbox.checked) {
-                    logHighlighter('Unchecking follow company before submission...');
-                    clickElement(followCompanyCheckbox);
+                    logHighlighter('Follow company checkbox is checked. Unchecking before submission...');
+                    uncheckFollowCompany(followCompanyCheckbox);
+                    // Do NOT submit yet! Wait for next cycle to ensure the checkbox is actually unchecked
+                    setTimeout(() => throttledStart(), 300);
+                    return;
                 }
                 
-                logHighlighter("Review step detected, clicking Submit Application...");
+                logHighlighter("Review step detected (follow company unchecked), clicking Submit Application...");
                 clickElement(submitButton);
                 return;
             }
@@ -294,15 +297,39 @@
 
 function clickElement(element) {
     if (!element) return;
-    element.click();
     
-    // Also dispatch pointer and mouse events in case standard .click() is ignored by the framework
+    // Dispatch pointer and mouse events before clicking in case framework requires them
     const eventOptions = { bubbles: true, cancelable: true, view: window };
     element.dispatchEvent(new PointerEvent('pointerdown', eventOptions));
     element.dispatchEvent(new MouseEvent('mousedown', eventOptions));
     element.dispatchEvent(new PointerEvent('pointerup', eventOptions));
     element.dispatchEvent(new MouseEvent('mouseup', eventOptions));
-    element.dispatchEvent(new MouseEvent('click', eventOptions));
+    element.click();
+}
+
+function uncheckFollowCompany(checkbox) {
+    if (!checkbox || !checkbox.checked) return;
+
+    // 1. Try clicking the associated label first (preferred by LinkedIn UI)
+    const label = (checkbox.id ? document.querySelector(`label[for="${checkbox.id}"]`) : null) || checkbox.closest('label');
+    if (label) {
+        logHighlighter('Clicking label for follow company checkbox...');
+        label.click();
+    }
+    
+    // 2. If still checked, click the checkbox directly
+    if (checkbox.checked) {
+        logHighlighter('Checkbox still checked, clicking input directly...');
+        checkbox.click();
+    }
+
+    // 3. If still checked, force checked property and dispatch change events
+    if (checkbox.checked) {
+        logHighlighter('Checkbox still checked, forcing checked=false with events...');
+        checkbox.checked = false;
+        checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+        checkbox.dispatchEvent(new Event('input', { bubbles: true }));
+    }
 }
 
 function waitForElm(selector) {
