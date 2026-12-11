@@ -1,392 +1,410 @@
 // ==UserScript==
 // @name         Easy Apply -> make it even easier
-// @version      0.2.1
-// @description  Makes "Easy Apply" actually easy: 1) auto uncheck company to follow 2) closes pop after submit 3) auto click next on contact info 4) auto select SWE/SDET resume 5) logs empty fields on questions 6) auto submit 7) close post-apply popups 8) handle safety reminders 9) handle work auth and other steps
+// @version      0.3.2
+// @description  Makes "Easy Apply" actually easy (new LinkedIn SDUI dialog): unfollow company, auto next/review/submit, resume pick, logs empty required fields, closes post-apply popups
 // @author       kyxap | https://github.com/kyxap
 // @match        https://www.linkedin.com/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=linkedin.com
-// @updateURL    https://github.com/kyxap/tampermonkey-userscripts/raw/main/linkedin/Easy%20Apply%20--%20make%20it%20even%20easier.user.js
-// @downloadURL  https://github.com/kyxap/tampermonkey-userscripts/raw/main/linkedin/Easy%20Apply%20--%20make%20it%20even%20easier.user.js
-// @supportURL   https://github.com/kyxap/tampermonkey-userscripts/issues
 // @grant        none
 // ==/UserScript==
 
 (function () {
     'use strict';
 
-    const followCompanySelector = 'input#follow-company-checkbox, input[id*="follow-company"]';
-    const doneButtonOnPopUpSelector = 'div[data-test-modal][role="dialog"] > .artdeco-modal__actionbar .artdeco-button .artdeco-button__text'
-    const xButtonOnPopUpSelector = 'button[data-test-modal-close-btn]';
-    const nextButtonSelector = 'button[data-easy-apply-next-button]';
-    const reviewButtonSelector = 'button[data-live-test-easy-apply-review-button]';
-    const submitButtonSelector = 'button[data-live-test-easy-apply-submit-button]';
-    const continueApplyingButtonSelector = 'button[data-live-test-job-apply-button]';
-    const stepHeaderSelector = '.jobs-easy-apply-modal h3';
-    
-    // Selectors for the "Next best action" / "Application Sent" modal
-    const postApplyModalSelector = 'div[data-test-modal][aria-labelledby="post-apply-modal"]';
+    const CLICK_COOLDOWN_MS = 800;
+    // Если тип вакансии не определился: 'SWE' / 'SDET' или 'Unknown' (ждать ручного выбора)
+    const DEFAULT_JOB_TYPE = 'SWE';
+
+    let lastClickAt = 0;
+    let resumeAttempts = 0;
 
     const jobTitleSelectors = [
         '.job-details-jobs-unified-top-card__job-title',
-        'h1.t-24.t-bold',
         '.jobs-unified-top-card__job-title',
-        '.job-card-list__title'
+        'h1.t-24.t-bold',
+        'h1'
     ];
 
-    // Create a throttled version of the start function to prevent starvation from continuous mutations
+    const log = (m) => console.log('[userscript-easy-apply] ' + m);
+    const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+
     const throttledStart = throttle(start, 500);
+    new MutationObserver(throttledStart).observe(document.body, {subtree: true, childList: true});
+    setInterval(throttledStart, 1000);
 
-    // Create a MutationObserver
-    var observer = new MutationObserver(throttledStart);
 
-    // Observe changes in the document
-    observer.observe(document.body, { subtree: true, childList: true });
+    // ---------- helpers ----------
 
-    function getJobType() {
-        let title = "";
-        for (const selector of jobTitleSelectors) {
-            const el = document.querySelector(selector);
-            if (el && el.textContent.trim()) {
-                title = el.textContent.trim().toLowerCase();
-                break;
-            }
-        }
-
-        if (!title) return "Unknown";
-
-        const sdetKeywords = ["sdet", "qa", "quality assurance", "test engineer", "automation engineer", "developer in test", "engineer in test"];
-        const sweKeywords = ["software engineer", "software developer", "full stack", "backend", "frontend", "systems engineer"];
-
-        if (sdetKeywords.some(kw => title.includes(kw))) {
-            return "SDET";
-        } else if (sweKeywords.some(kw => title.includes(kw))) {
-            return "SWE";
-        }
-
-        return "Unknown";
+    function findButton(root, texts) {
+        return Array.from(root.querySelectorAll('button')).find(
+            (b) => !b.disabled && texts.includes(norm(b.textContent))
+        );
     }
 
-    /**
-     * Checks for empty required fields.
-     * @returns {boolean} True if all fields are filled, false otherwise.
-     */
-    function isFormComplete() {
-        const formElements = document.querySelectorAll('.jobs-easy-apply-modal .fb-dash-form-element');
-        let emptyFields = [];
+    function getStepTitle(dialog) {
+        const p = dialog.querySelector('[data-testid="lazy-column"] p');
+        return norm(p && p.textContent);
+    }
 
-        formElements.forEach(container => {
-            const labelEl = container.querySelector('label, legend span[data-test-form-builder-radio-button-form-component__title]');
-            const fieldName = labelEl ? labelEl.textContent.trim() : "Unknown Field";
+    function classifyTitle(t) {
+        if (/\b(sdet|qa|quality assurance|quality engineer|test(ing)? engineer|test automation|automation engineer|developer in test|engineer in test)\b/.test(t)) return 'SDET';
+        if (/\b(engineer|developer)\b/.test(t)) return 'SWE';
+        return null;
+    }
 
-            const radios = container.querySelectorAll('input[type="radio"]');
-            if (radios.length > 0) {
-                const isChecked = Array.from(radios).some(r => r.checked);
-                if (!isChecked) {
-                    emptyFields.push({ name: fieldName, type: "Radio" });
-                }
-                return;
+    function getJobType() {
+        const dialog = document.querySelector('dialog[open]');
+        const candidates = [];
+        const push = (txt) => {
+            const t = norm(txt);
+            if (t && t.length < 150 && !candidates.includes(t)) candidates.push(t);
+        };
+
+        for (const sel of jobTitleSelectors) {
+            document.querySelectorAll(sel).forEach((el) => {
+                if (!dialog || !dialog.contains(el)) push(el.textContent);
+            });
+        }
+
+        const m = location.search.match(/currentJobId=(\d+)/) || location.pathname.match(/\/jobs\/view\/(\d+)/);
+        if (m) {
+            document.querySelectorAll(`a[href*="${m[1]}"]`).forEach((a) => {
+                if (!dialog || !dialog.contains(a)) push(a.getAttribute('aria-label') || a.textContent);
+            });
+        }
+
+        push(document.title.split('|')[0]);
+
+        for (const c of candidates) {
+            const type = classifyTitle(c);
+            if (type) {
+                log(`Job title: "${c}" -> ${type}`);
+                return type;
+            }
+        }
+        log(`Could not classify job title. Candidates: ${candidates.slice(0, 6).join(' || ') || '(none)'}`);
+        return DEFAULT_JOB_TYPE;
+    }
+
+    function labelTextFor(el, dialog) {
+        if (el.id) {
+            const l = dialog.querySelector(`label[for="${el.id}"]`);
+            if (l && l.textContent.trim()) return l.textContent.trim();
+        }
+        if (el.getAttribute('aria-label')) return el.getAttribute('aria-label');
+        const wrap = el.closest('label, fieldset');
+        return wrap ? wrap.textContent.trim().slice(0, 80) : 'Unknown Field';
+    }
+
+    // true, когда все REQUIRED поля заполнены
+    function isFormComplete(dialog) {
+        const missing = [];
+        const seenRadioGroups = new Set();
+
+        dialog.querySelectorAll('input, select, textarea').forEach((el) => {
+            const type = (el.type || '').toLowerCase();
+            if (['hidden', 'button', 'submit', 'file', 'checkbox'].includes(type)) return;
+            if (el.getAttribute('data-testid') === 'typeahead-input' && !el.required) return;
+
+            const required = el.required || el.getAttribute('aria-required') === 'true';
+            let empty = false;
+
+            if (type === 'radio') {
+                if (seenRadioGroups.has(el.name)) return;
+                seenRadioGroups.add(el.name);
+                const group = dialog.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`);
+                empty = !Array.from(group).some((r) => r.checked);
+            } else {
+                empty = !el.value || !el.value.trim();
             }
 
-            const textInput = container.querySelector('input[type="text"], textarea');
-            if (textInput) {
-                if (!textInput.value.trim()) {
-                    emptyFields.push({ name: fieldName, type: "Text" });
-                }
-                return;
-            }
-
-            const select = container.querySelector('select');
-            if (select) {
-                if (select.value === "Select an option" || !select.value) {
-                    emptyFields.push({ name: fieldName, type: "Select" });
-                }
-                return;
-            }
+            if (empty) missing.push({name: labelTextFor(el, dialog), required});
         });
 
-        if (emptyFields.length === 0) {
-            logHighlighter("All fields are pre-filled! Ready to proceed.");
+        const blocking = missing.filter((m) => m.required);
+        missing.forEach((m) => log(`  - ${m.required ? '[REQUIRED]' : '[optional]'} ${m.name}`));
+        if (blocking.length === 0) {
+            log('All required fields are filled.');
             return true;
-        } else {
-            logHighlighter(`Found ${emptyFields.length} empty fields that need input:`);
-            emptyFields.forEach(f => {
-                logHighlighter(`  - [${f.type}] ${f.name}`);
-            });
+        }
+        log(`Found ${blocking.length} empty required field(s).`);
+        return false;
+    }
+
+    // ---------- resume ----------
+
+    function getResumeRadios(dialog) {
+        return Array.from(dialog.querySelectorAll('input[type="radio"]'))
+            .filter((r) => /\.(pdf|docx?)$/i.test(r.getAttribute('aria-label') || ''));
+    }
+
+    function findResumeRadio(radios, jobType) {
+        const re = new RegExp(`(^|[^A-Z0-9])${jobType.toUpperCase()}([^A-Z0-9]|$)`);
+        // порядок в DOM = от новых к старым, берём первый
+        return radios.find((r) => re.test((r.getAttribute('aria-label') || '').toUpperCase()));
+    }
+
+    function selectResumeRadio(radio, attempt) {
+        if (attempt === 1) {
+            let n = radio.parentElement;
+            while (n && !n.querySelector('[role="button"]')) n = n.parentElement;
+            const cardBtn = n && n.querySelector('[role="button"]');
+            if (cardBtn) {
+                clickElement(cardBtn);
+                return;
+            }
+        }
+        clickElement(radio);
+        const label = radio.id && document.querySelector(`label[for="${radio.id}"]`);
+        if (!radio.checked && label) clickElement(label);
+    }
+
+    let lastNavStep = '', lastNavAt = 0;
+
+    function clickNav(btn, step) {
+        const now = Date.now();
+        if (step === lastNavStep && now - lastNavAt < 4000) {
+            log(`Already clicked on "${step}", waiting for the step to change...`);
+            return;
+        }
+        if (click(btn)) {
+            lastNavStep = step;
+            lastNavAt = now;
+        }
+    }
+
+    function click(el) {
+        const now = Date.now();
+        const wait = CLICK_COOLDOWN_MS - (now - lastClickAt);
+        if (wait > 0) {
+            // клик попал в кулдаун: повторим проход, когда он закончится
+            setTimeout(throttledStart, wait + 50);
             return false;
         }
+        lastClickAt = now;
+        clickElement(el);
+        return true;
+    }
+
+    // ---------- main ----------
+
+// Окна LinkedIn внутри #interop-outlet (кнопки лежат в его shadow root)
+    function handleLegacyModals() {
+        const outlet = document.querySelector('#interop-outlet');
+        const root = outlet && (outlet.shadowRoot || outlet);
+        if (!root) return false;
+
+        const buttons = Array.from(root.querySelectorAll('button')).filter((b) => !b.disabled);
+        if (!buttons.length) return false;
+
+        const label = (b) => norm(b.textContent) || norm(b.getAttribute('aria-label'));
+        const byText = (re) => buttons.find((b) => re.test(label(b)));
+        const isSent = /application was sent|application sent/.test(norm(root.textContent));
+
+        const notNow = byText(/^not now$/);
+        if (notNow) { log('interop-outlet -> Not now'); click(notNow); return true; }
+
+        const done = byText(/^done$/);
+        if (done) { log('interop-outlet -> Done'); click(done); return true; }
+
+        if (isSent) {
+            const dismiss = byText(/^(dismiss|close)$/);
+            if (dismiss) { log('interop-outlet (sent) -> Dismiss'); click(dismiss); return true; }
+            log('interop-outlet: sent modal, no known button. Buttons: ' + buttons.map(label).join(', '));
+        }
+        return false;
     }
 
     function start() {
-        const modalPresent = document.querySelector('div[data-test-modal], .artdeco-modal');
-        const safetyHeader = document.querySelector('h2#header');
-        const isSafetyReminder = safetyHeader && safetyHeader.textContent.trim() === "Job search safety reminder";
-        
-        if (!modalPresent && !isSafetyReminder) {
+        if (handleLegacyModals()) return;
+
+        const dialogs = Array.from(document.querySelectorAll('dialog[open]'));
+        if (!dialogs.length) {
+            resumeAttempts = 0;
             return;
         }
-        logHighlighter("Easy Apply script is active...");
 
-            // 0. Handle "Job search safety reminder" modal
-            const safetyReminderHeader = document.querySelector('h2#header');
-            if (safetyReminderHeader && safetyReminderHeader.textContent.trim() === "Job search safety reminder") {
-                const continueButton = document.querySelector(continueApplyingButtonSelector);
-                if (continueButton) {
-                    logHighlighter("Safety reminder detected, clicking 'Continue applying'...");
-                    continueButton.click();
+        for (const dialog of dialogs) {
+            const header = norm((dialog.querySelector('h2') || {}).textContent);
+
+            // 0. Safety reminder
+            if (header.includes('job search safety reminder')) {
+                const btn = findButton(dialog, ['continue applying']);
+                if (btn) {
+                    log('Safety reminder -> Continue applying');
+                    click(btn);
                     return;
                 }
             }
 
-            const currentStepHeader = document.querySelector(stepHeaderSelector);
-            const stepText = currentStepHeader ? currentStepHeader.textContent.trim().toLowerCase() : "";
-
-            // Check for submission errors or application error feedback (scoped inside the modal)
-            const errorEl = modalPresent ? modalPresent.querySelector('.artdeco-inline-feedback--error, .artdeco-inline-feedback[role="alert"], [data-test-form-builder-error]') : null;
-            if (errorEl) {
-                const errorText = errorEl.textContent.trim();
-                if (errorText) {
-                    logHighlighter(`Form/Submission error detected: "${errorText}"`);
-                    if (errorText.toLowerCase().includes("already applied")) {
-                        const closeBtn = modalPresent.querySelector(xButtonOnPopUpSelector);
-                        if (closeBtn) {
-                            logHighlighter("Already applied error, closing modal...");
-                            clickElement(closeBtn);
-                            return;
-                        }
-                    }
-                    // Stand by so we don't click endlessly on errors
+            // Post-apply popups
+            const notNow = findButton(dialog, ['not now']);
+            const done = findButton(dialog, ['done']);
+            const text = norm(dialog.textContent);
+            if (notNow) {
+                log('Post-apply popup -> Not now');
+                click(notNow);
+                return;
+            }
+            if (done) {
+                log('Post-apply popup -> Done');
+                click(done);
+                return;
+            }
+            if (text.includes('application was sent') || text.includes('application sent')) {
+                const close = dialog.querySelector('button[aria-label="Dismiss"]');
+                if (close) {
+                    log('Application sent -> Dismiss');
+                    click(close);
                     return;
                 }
             }
 
-            // 1. Contact info step (Auto-click)
-            if (stepText.includes("contact info")) {
-                const nextButton = document.querySelector(nextButtonSelector);
-                if (nextButton) {
-                    logHighlighter("Contact info step detected, clicking Next...");
-                    clickElement(nextButton);
+            if (!header.startsWith('apply to')) continue;
+
+            const step = getStepTitle(dialog);
+            log(`Easy Apply step: "${step}"`);
+
+            if (text.includes('already applied')) {
+                const close = dialog.querySelector('button[aria-label="Dismiss"]');
+                if (close) {
+                    log('Already applied -> Dismiss');
+                    click(close);
                     return;
                 }
             }
 
-            // 2. Resume step (AUTO-SELECT + AUTO-CLICK)
-            if (stepText.includes("resume")) {
+            if (dialog.querySelector('[aria-invalid="true"]')) {
+                log('Invalid field(s) detected, standing by for manual input.');
+                return;
+            }
+
+            const submitBtn = findButton(dialog, ['submit application', 'submit']);
+            const reviewBtn = findButton(dialog, ['review']);
+            const nextBtn = findButton(dialog, ['next', 'continue']);
+
+            // 1. Contact info
+            if (step.includes('contact info') && nextBtn) {
+                log('Contact info -> Next');
+                click(nextBtn);
+                return;
+            }
+
+            // 2. Resume
+            if (step.includes('resume')) {
                 const jobType = getJobType();
-                logHighlighter(`Resume step detected ("${stepText}"). We think this is: ${jobType}`);
-                
-                // Check if a resume is already selected (by user or pre-selected by LinkedIn)
-                const selectedResume = document.querySelector('.jobs-document-upload-redesign-card__container--selected');
-                if (selectedResume) {
-                    logHighlighter("A resume is already selected. Proceeding to next step...");
-                    const nextButton = document.querySelector(nextButtonSelector);
-                    if (nextButton) {
-                        clickElement(nextButton);
-                        return;
-                    }
-                }
-                
-                if (jobType !== "Unknown") {
-                    const resumeContainers = document.querySelectorAll('.jobs-document-upload-redesign-card__container');
-                    let targetResume = null;
-                    
-                    resumeContainers.forEach(container => {
-                        const fileNameEl = container.querySelector('.jobs-document-upload-redesign-card__file-name');
-                        if (fileNameEl && fileNameEl.textContent.trim().toUpperCase().includes(jobType)) {
-                            targetResume = container;
-                        }
-                    });
+                const radios = getResumeRadios(dialog);
+                const proceed = reviewBtn || nextBtn;   // на этом шаге кнопка "Review"
+                log(`Resume step. Job type: ${jobType}, options: ${radios.length}`);
 
-                    if (targetResume) {
-                        logHighlighter(`Target resume (${jobType}) found! Selecting...`);
-                        
-                        // Check if already selected
-                        if (!targetResume.classList.contains('jobs-document-upload-redesign-card__container--selected')) {
-                            clickElement(targetResume);
-                        }
-
-                        const nextButton = document.querySelector(nextButtonSelector);
-                        if (nextButton) {
-                            logHighlighter("Proceeding to next step...");
-                            clickElement(nextButton);
-                            return;
-                        }
+                if (jobType === 'Unknown') {
+                    if (radios.some((r) => r.checked) && proceed) {
+                        log('Unknown job type, using preselected resume -> proceed');
+                        click(proceed);
                     } else {
-                        logHighlighter(`No resume found containing "${jobType}". Standing by for manual selection.`);
+                        log('Unknown job type. Standing by for manual resume selection.');
                     }
-                } else {
-                    logHighlighter("Job type is Unknown. Standing by for manual resume selection.");
+                    return;
                 }
-                
-                // Log options for visibility even if we stand by
-                const resumes = document.querySelectorAll('.jobs-document-upload-redesign-card__file-name');
-                if (resumes.length > 0) {
-                    logHighlighter(`Found ${resumes.length} resume options:`);
-                    resumes.forEach(r => logHighlighter(`  - ${r.textContent.trim()}`));
+
+                const target = findResumeRadio(radios, jobType);
+                if (!target) {
+                    log(`No resume containing "${jobType}" found. Standing by.`);
+                    return;
                 }
+
+                if (target.checked) {
+                    resumeAttempts = 0;
+                    if (proceed) {
+                        log(`${target.getAttribute('aria-label')} selected -> proceed`);
+                        click(proceed);
+                    }
+                    return;
+                }
+
+                if (resumeAttempts >= 3) {
+                    log('Could not select resume automatically. Standing by.');
+                    return;
+                }
+                resumeAttempts++;
+                log(`Selecting resume: ${target.getAttribute('aria-label')} (attempt ${resumeAttempts})`);
+                selectResumeRadio(target, resumeAttempts);
+                setTimeout(throttledStart, 500);
                 return;
             }
 
-            // 3. Final Review step & Submit (Auto-click)
-            const submitButton = document.querySelector(submitButtonSelector);
-            if (submitButton) {
-                const followCompanyCheckbox = document.querySelector(followCompanySelector);
-                if (followCompanyCheckbox && followCompanyCheckbox.checked) {
-                    logHighlighter('Follow company checkbox is checked. Unchecking before submission...');
-                    uncheckFollowCompany(followCompanyCheckbox);
-                    // Do NOT submit yet! Wait for next cycle to ensure the checkbox is actually unchecked
-                    setTimeout(() => throttledStart(), 300);
+            // 3. Final review: unfollow company, then submit
+            if (submitBtn) {
+                const follow = Array.from(dialog.querySelectorAll('input[type="checkbox"]')).find((cb) =>
+                    norm(labelTextFor(cb, dialog)).includes('follow')
+                );
+                if (follow && follow.checked) {
+                    log('Unchecking "follow company"...');
+                    uncheckFollowCompany(follow, dialog);
+                    setTimeout(throttledStart, 400);
                     return;
                 }
-                
-                logHighlighter("Review step detected (follow company unchecked), clicking Submit Application...");
-                clickElement(submitButton);
+                log('Submitting application...');
+                click(submitBtn);
                 return;
             }
 
-            // 4. Intermediate Steps (Questions, Work Auth, etc.)
-            const reviewButton = document.querySelector(reviewButtonSelector);
-            const nextButton = document.querySelector(nextButtonSelector);
-            const btnToClick = reviewButton || nextButton;
-            
-            if (btnToClick) {
-                logHighlighter(`Intermediate step detected ("${stepText}"). Checking fields...`);
-                const complete = isFormComplete();
-                
-                if (complete) {
-                    logHighlighter(`Form complete, clicking ${reviewButton ? "Review" : "Next"}...`);
-                    clickElement(btnToClick);
-                    return;
+            // 4. Questions / work auth / etc.
+            const btn = reviewBtn || nextBtn;
+            if (btn) {
+                if (isFormComplete(dialog)) {
+                    log(`Form complete -> ${reviewBtn ? 'Review' : 'Next'}`);
+                    click(btn);
                 } else {
-                    logHighlighter(`Standing by for manual input on "${stepText}" step.`);
-                    return;
+                    log(`Standing by for manual input on "${step}".`);
                 }
+                return;
             }
-
-            // 5. Done button / Post-apply NBA / Dialog close handling
-            const modals = document.querySelectorAll('div[data-test-modal], .artdeco-modal');
-            for (const modal of modals) {
-                // Find "Not now" button
-                const notNowBtn = Array.from(modal.querySelectorAll('button')).find(btn => btn.textContent.trim().toLowerCase() === "not now");
-                if (notNowBtn) {
-                    logHighlighter('NBA modal/popup detected, clicking "Not now"...');
-                    clickElement(notNowBtn);
-                    return;
-                }
-
-                // Find "Done" button
-                const doneBtn = Array.from(modal.querySelectorAll('button')).find(btn => btn.textContent.trim().toLowerCase() === "done");
-                if (doneBtn) {
-                    logHighlighter('Done button detected inside modal, clicking Done...');
-                    clickElement(doneBtn);
-                    return;
-                }
-
-                // If application was sent, but only X button is present, click close
-                const headerText = modal.textContent.toLowerCase();
-                if (headerText.includes("application was sent") || headerText.includes("application sent")) {
-                    const closeBtn = modal.querySelector(xButtonOnPopUpSelector);
-                    if (closeBtn) {
-                        logHighlighter('NBA modal detected, clicking close (X)...');
-                        clickElement(closeBtn);
-                        return;
-                    }
-                }
-            }
-    }
-})();
-
-function clickElement(element) {
-    if (!element) return;
-    
-    // Dispatch pointer and mouse events before clicking in case framework requires them
-    const eventOptions = { bubbles: true, cancelable: true, view: window };
-    element.dispatchEvent(new PointerEvent('pointerdown', eventOptions));
-    element.dispatchEvent(new MouseEvent('mousedown', eventOptions));
-    element.dispatchEvent(new PointerEvent('pointerup', eventOptions));
-    element.dispatchEvent(new MouseEvent('mouseup', eventOptions));
-    element.click();
-}
-
-function uncheckFollowCompany(checkbox) {
-    if (!checkbox || !checkbox.checked) return;
-
-    // 1. Try clicking the associated label first (preferred by LinkedIn UI)
-    const label = (checkbox.id ? document.querySelector(`label[for="${checkbox.id}"]`) : null) || checkbox.closest('label');
-    if (label) {
-        logHighlighter('Clicking label for follow company checkbox...');
-        label.click();
-    }
-    
-    // 2. If still checked, click the checkbox directly
-    if (checkbox.checked) {
-        logHighlighter('Checkbox still checked, clicking input directly...');
-        checkbox.click();
-    }
-
-    // 3. If still checked, force checked property and dispatch change events
-    if (checkbox.checked) {
-        logHighlighter('Checkbox still checked, forcing checked=false with events...');
-        checkbox.checked = false;
-        checkbox.dispatchEvent(new Event('change', { bubbles: true }));
-        checkbox.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-}
-
-function waitForElm(selector) {
-    return new Promise((resolve, reject) => {
-        // Check if the element is already present
-        if (document.querySelector(selector)) {
-            return resolve(document.querySelector(selector));
         }
+    }
 
-        let timeoutId;
+    function clickElement(element) {
+        if (!element) return;
+        const o = {bubbles: true, cancelable: true, view: window};
+        element.dispatchEvent(new PointerEvent('pointerdown', o));
+        element.dispatchEvent(new MouseEvent('mousedown', o));
+        element.dispatchEvent(new PointerEvent('pointerup', o));
+        element.dispatchEvent(new MouseEvent('mouseup', o));
+        element.click();
+    }
 
-        const observer = new MutationObserver(mutations => {
-            // Check if the element is now present
-            if (document.querySelector(selector)) {
-                observer.disconnect();
-                clearTimeout(timeoutId);
-                resolve(document.querySelector(selector));
-            }
-        });
+    function uncheckFollowCompany(checkbox, dialog) {
+        if (!checkbox || !checkbox.checked) return;
+        const label = (checkbox.id && dialog.querySelector(`label[for="${checkbox.id}"]`)) || checkbox.closest('label');
+        if (label) label.click();
+        if (checkbox.checked) checkbox.click();
+        if (checkbox.checked) {
+            checkbox.checked = false;
+            checkbox.dispatchEvent(new Event('change', {bubbles: true}));
+            checkbox.dispatchEvent(new Event('input', {bubbles: true}));
+        }
+    }
 
-        // Observe changes in the document
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true
-        });
-    });
-}
-
-// Throttle function to limit the frequency of calls without starvation
-function throttle(func, limit) {
-    let lastFunc;
-    let lastRan;
-    return function() {
-        const context = this;
-        const args = arguments;
-        if (!lastRan) {
-            func.apply(context, args);
-            lastRan = Date.now();
-        } else {
-            clearTimeout(lastFunc);
-            const remaining = limit - (Date.now() - lastRan);
-            if (remaining <= 0) {
-                func.apply(context, args);
+    function throttle(func, limit) {
+        let lastFunc, lastRan;
+        return function () {
+            const ctx = this, args = arguments;
+            if (!lastRan) {
+                func.apply(ctx, args);
                 lastRan = Date.now();
             } else {
-                lastFunc = setTimeout(function() {
-                    func.apply(context, args);
+                clearTimeout(lastFunc);
+                const remaining = limit - (Date.now() - lastRan);
+                if (remaining <= 0) {
+                    func.apply(ctx, args);
                     lastRan = Date.now();
-                }, remaining);
+                } else {
+                    lastFunc = setTimeout(() => {
+                        func.apply(ctx, args);
+                        lastRan = Date.now();
+                    }, remaining);
+                }
             }
-        }
-    };
-}
-
-function logHighlighter(logToHighlight) {
-    const debug = true;
-    if (debug) {
-        console.log('[userscript-easy-apply] ' + logToHighlight);
+        };
     }
-}
+})();
